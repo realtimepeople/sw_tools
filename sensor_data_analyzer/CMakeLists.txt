@@ -32,6 +32,7 @@ set(HEADER_FILES
     src/embedded_math.h
     src/embedded_memory.h
     src/mainpage.h
+    src/SIL_multi_pass.h
     src/system_configuration.h
     src/takeoff_finder.h
     src/utc_time_of_week.h

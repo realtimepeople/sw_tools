@@ -67,6 +67,22 @@ time_fields ()
   return v;
 }
 
+const larus::FieldList&
+noncausal_fields ()
+{
+  static const larus::FieldList v =
+    {
+      { "noncausal_wind_north", larus::DType::f4, "non-causal wind north from the previous SIL pass: unprocessed instant wind (airborne), Gaussian filter sigma = SIL_NONCAUSAL_WIND_TC, 0 if not available" },
+      { "noncausal_wind_east", larus::DType::f4, "non-causal wind east from the previous SIL pass" },
+      { "noncausal_wind_down", larus::DType::f4, "non-causal wind down from the previous SIL pass" },
+      { "noncausal_vario_uncompensated", larus::DType::f4, "non-causal uncompensated GNSS vario from the previous SIL pass, zero-phase pt2 SIL_NONCAUSAL_VARIO_TC" },
+      { "noncausal_speed_compensation", larus::DType::f4, "non-causal GNSS speed compensation from the previous SIL pass, zero-phase pt2 SIL_NONCAUSAL_VARIO_TC" },
+      { "noncausal_vario", larus::DType::f4, "non-causal TEK vario (uncompensated + speed compensation) from the previous SIL pass, zero-phase pt2 SIL_NONCAUSAL_VARIO_TC" },
+      { "noncausal_vario_udu", larus::DType::f4, "non-causal TEK vario from KalmanVario_UDU (uncompensated UDU + speed compensation, unfiltered) of the previous SIL pass, centered Gaussian filter FWHM = SIL_NONCAUSAL_VARIO_UDU_FWHM, 0 if not available" },
+    };
+  return v;
+}
+
 template<typename T>
   T
   load (const uint8_t *p)
@@ -170,7 +186,7 @@ parquet_export_t::~parquet_export_t ()
 }
 
 bool
-parquet_export_t::open (const char *path, bool with_external_wind)
+parquet_export_t::open (const char *path, bool with_external_wind, bool with_noncausal)
 {
   close ();
   implementation &d = *impl;
@@ -189,6 +205,11 @@ parquet_export_t::open (const char *path, bool with_external_wind)
       format += "+variometer";
       d.fields = d.fields + time_fields ();
       format += "+time_ms";
+      if (with_noncausal)
+	{
+	  d.fields = d.fields + noncausal_fields ();
+	  format += "+noncausal";
+	}
 
       d.offset.resize (d.fields.size ());
       size_t o = 0;

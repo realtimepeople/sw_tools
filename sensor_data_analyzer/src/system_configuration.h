@@ -54,6 +54,24 @@
 // (processing always starts at the file start); 0: write all samples
 #define OUTPUT_START_BEFORE_TAKEOFF_S	120
 
+// multi-pass SIL (SIL_multi_pass.h): run the algorithms SIL_PASSES times over the log file.
+// Every pass starts with the same state and the same (constant) EEPROM data.
+// Between the passes non-causal wind, vario and speed compensation are derived
+// from the pass just finished; only the last pass writes the output files.
+#define SIL_PASSES			1 // 1: single causal pass as before
+#define SIL_INJECT_NONCAUSAL_WIND	1 // from pass 2 on the speed compensator uses the non-causal wind
+#define SIL_NONCAUSAL_WIND_TC		30.0f // s, sigma of the Gaussian filter on the unprocessed instant wind (airborne samples only)
+#define SIL_NONCAUSAL_VARIO_TC		0.0f  // s, zero-phase pt2 on vario and speed compensation, 0: configuration( VARIO_TC)
+#define SIL_NONCAUSAL_VARIO_UDU_FWHM	1.0f  // s, full width at half maximum of the centered Gaussian on the unfiltered KalmanVario_UDU TEK vario
+// Note: the output's non-causal columns come from the pass before the last one.
+// With the wind injection, use 3 passes to get them consistent with the injected wind:
+// pass 1 -> non-causal wind, pass 2 with it -> non-causal vario, pass 3 writes both.
+
+#if (SIL_PASSES > 1) && SIL_INJECT_NONCAUSAL_WIND
+# undef  INJECT_EXTERNAL_WIND
+# define INJECT_EXTERNAL_WIND	1 // navigator.cpp: external_wind replaces the speed compensator wind if north != 0
+#endif
+
 #define ASSERT  assert     //ASSERT is available in the sensor firmware.  assert in the C++ analyser environment.
 
 #endif /* SRC_SYSTEM_CONFIGURATION_H_ */

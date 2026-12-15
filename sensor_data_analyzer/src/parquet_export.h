@@ -16,7 +16,10 @@
 // the vertical speed compensator wind, the experimental netto vario
 // the unfiltered pressure vario and the old-fashioned pure pressure vario
 // (not in state_vector_t, which is the .f124 layout),
-// followed by time_ms (int32, UTC time of week, see utc_time_of_week.h).
+// followed by time_ms (int32, UTC time of week, see utc_time_of_week.h),
+// optionally followed by the non-causal data of the previous SIL pass
+// (SIL_multi_pass.h): wind north, east, down, uncompensated vario,
+// speed compensation, TEK vario and KalmanVario_UDU TEK vario.
 //
 // No Arrow headers here on purpose: persistent_data.h does "#define READ true",
 // which breaks arrow::io::FileMode::READ in any translation unit including both.
@@ -26,7 +29,7 @@ public:
   parquet_export_t ();
   ~parquet_export_t ();
 
-  bool open (const char *path, bool with_external_wind);
+  bool open (const char *path, bool with_external_wind, bool with_noncausal = false);
   // record: packed binary record, must be exactly record_size() bytes
   bool append (const void *record, size_t size_bytes);
   bool close ();

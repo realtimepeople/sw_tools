@@ -52,6 +52,8 @@
 #include "compass_calibrator_3D.h"
 #include "mutex_implementation.h"
 #include "takeoff_finder.h"
+#include "SIL_multi_pass.h"
+#include <new>
 #if EXPORT_PARQUET_FILE
 # include "parquet_export.h"
 # include "utc_time_of_week.h"
@@ -118,6 +120,16 @@ uint32_t fake_system_state // fake system state here in lack of hardware
 uint32_t UNIQUE_ID[4] =
   { 0x4711, 0, 0, 0 };
 
+//! bring a global object back to its state at program start: zero, then default-constructed
+template<class T>
+  void
+  reset_global (T &object)
+  {
+    object.~T ();
+    memset ((void*) &object, 0, sizeof(T));
+    new (&object) T;
+  }
+
 int
 main (int argc, char *argv[])
 {
@@ -139,9 +151,6 @@ main (int argc, char *argv[])
     {
 	  read_permanent_data_file (argv[2]);
 	  start_with_given_configuration = true;
-	    if( organizer == 0)
-	      organizer = new organizer_t( coordinates, observations);
-	  organizer->initialize_before_measurement ();
     }
   else
     {
@@ -154,17 +163,12 @@ main (int argc, char *argv[])
       start_with_given_configuration = false;
     }
 
-  ifstream wind_file;
-  if( argc == 4)
-    {
-      wind_file.open( argv[3], ios::in | ios::binary | ios::ate);
-      if (not wind_file.is_open ())
-        {
-          cout << "Unable to open wind file";
-          return -1;
-        }
-      wind_file.seekg (0, ios::beg);
-    }
+  // constant EEPROM data: every pass starts with this snapshot
+  static EEPROM_file_system_node EEPROM_storage_snapshot[EEPROM_FILE_SYSTEM_SIZE];
+  memcpy (EEPROM_storage_snapshot, permanent_data_file_storage, sizeof(EEPROM_storage_snapshot));
+  const EEPROM_file_system<LOWEST_UNUSED_EEPROM_ID> EEPROM_file_system_snapshot = permanent_data_file;
+  static config_param_type config_parameters_snapshot[EEPROM_PARAMETER_ID_END];
+  memcpy (config_parameters_snapshot, config_parameters, sizeof(config_parameters_snapshot));
 
   ifstream in_file (argv[1], ios::in | ios::binary | ios::ate);
   if (not in_file.is_open ())
@@ -173,11 +177,8 @@ main (int argc, char *argv[])
       return -1;
     }
 
-  in_file.seekg (0, ios::beg);
-
   // pre-processing: skip the output before takeoff - OUTPUT_START_BEFORE_TAKEOFF_S
   unsigned output_start_sample = 0;
-  unsigned sample_index = 0; // BASIC_SENSOR_DATA / IMU_DATA records, counted as in find_takeoff_sample
 #if OUTPUT_START_BEFORE_TAKEOFF_S > 0
     {
       const unsigned SAMPLES_BEFORE_TAKEOFF = OUTPUT_START_BEFORE_TAKEOFF_S * 100; // 100 Hz
@@ -194,6 +195,96 @@ main (int argc, char *argv[])
 #endif
 
   uint32_t *input_buffer = new uint32_t[MAX_SUPPORTED_RECORD_SIZE_WORDS];
+  SIL::multi_pass_t &multi_pass = SIL::multi_pass_t::instance ();
+
+  // multi-pass SIL, see SIL_multi_pass.h
+  // The pass loop body is not indented to keep the history of the single-pass code readable.
+  for (unsigned pass = 0; pass < SIL_PASSES; ++pass)
+  {
+  const bool last_pass = (pass + 1 == SIL_PASSES);
+  if (SIL_PASSES > 1)
+    printf ("\n************ SIL pass %u of %u ************\n", pass + 1, (unsigned) SIL_PASSES);
+
+  // every pass starts with the constant EEPROM data ...
+  memcpy (permanent_data_file_storage, EEPROM_storage_snapshot, sizeof(EEPROM_storage_snapshot));
+  permanent_data_file = EEPROM_file_system_snapshot;
+  memcpy (config_parameters, config_parameters_snapshot, sizeof(config_parameters_snapshot));
+
+  // ... and the algorithms' state at program start
+  delete organizer;
+  organizer = 0;
+  reset_global (temporary_mag_calculation_data);
+  compass_calibrator_3D.~compass_calibrator_3D_t ();
+  new (&compass_calibrator_3D) compass_calibrator_3D_t (temporary_mag_calculation_data);
+  external_compass_calibrator_3D.~compass_calibrator_3D_t ();
+  new (&external_compass_calibrator_3D) compass_calibrator_3D_t (temporary_mag_calculation_data);
+  reset_global (state_vector);
+  reset_global (coordinates);
+  reset_global (observations);
+  reset_global (supplementary_data);
+#if INJECT_EXTERNAL_WIND
+  external_wind = float3vector ();
+#endif
+  multi_pass.begin_pass (pass);
+
+  if (start_with_given_configuration)
+    {
+      organizer = new organizer_t( coordinates, observations);
+      organizer->initialize_before_measurement ();
+    }
+
+  ifstream wind_file;
+  if( argc == 4)
+    {
+      wind_file.open( argv[3], ios::in | ios::binary | ios::ate);
+      if (not wind_file.is_open ())
+        {
+          cout << "Unable to open wind file";
+          return -1;
+        }
+      wind_file.seekg (0, ios::beg);
+    }
+
+  in_file.clear ();
+  in_file.seekg (0, ios::beg);
+  unsigned sample_index = 0; // BASIC_SENSOR_DATA / IMU_DATA records, counted as in find_takeoff_sample
+
+#if SIL_PASSES > 1
+  // before the 100 Hz update of the given sample: provide the non-causal data of the previous pass
+  auto SIL_before_100Hz = [&] (unsigned sample)
+    {
+      multi_pass.set_sample (sample);
+#if INJECT_EXTERNAL_WIND && SIL_INJECT_NONCAUSAL_WIND
+      if (not wind_file.is_open ()) // a given wind file has precedence
+	{
+	  float3vector wind; // zero north: no injection, see navigator.cpp
+	  multi_pass.previous (SIL::NONCAUSAL_WIND_NORTH, 0, wind);
+	  external_wind = wind;
+	}
+#endif
+    };
+
+  // behind the 100 Hz update: record the causal data of this pass
+  auto SIL_after_100Hz = [&] ()
+    {
+      if (last_pass)
+	return;
+      const navigator_t &navigator = organizer->get_navigator ();
+      const variometer_t &variometer = navigator.get_variometer ();
+      const float vario_uncompensated = variometer.get_vario_uncompensated_GNSS ();
+      const float speed_compensation = variometer.get_speed_compensation_GNSS ();
+      if (navigator.is_airborne ()) // on ground the instant wind is not a wind observation
+	multi_pass.record (SIL::WIND_NORTH, navigator.get_instant_wind ());
+      multi_pass.record (SIL::VARIO_UNCOMPENSATED, vario_uncompensated);
+      multi_pass.record (SIL::SPEED_COMPENSATION, speed_compensation);
+      multi_pass.record (SIL::VARIO_TEK, vario_uncompensated + speed_compensation);
+#if KALMAN_VARIO_UDU
+      if (variometer.vario_UDU_is_valid ())
+	multi_pass.record (SIL::VARIO_UDU_TEK, variometer.get_vario_uncompensated_UDU () + speed_compensation);
+#endif
+    };
+#endif
+
   unsigned records = 0;
 
   bool success;
@@ -208,10 +299,12 @@ main (int argc, char *argv[])
 #if INJECT_EXTERNAL_WIND
   parquet_with_external_wind = wind_file.is_open ();
 #endif
+  const bool parquet_with_noncausal = SIL_PASSES > 1;
   parquet_export_t parquet_file;
-  if (not parquet_file.open ((std::string (argv[1]) + ".parquet").c_str (),
-			     parquet_with_external_wind))
-    cout << "Parquet export disabled\n";
+  if (last_pass) // only the last pass writes the output
+    if (not parquet_file.open ((std::string (argv[1]) + ".parquet").c_str (),
+			       parquet_with_external_wind, parquet_with_noncausal))
+      cout << "Parquet export disabled\n";
 
   // time_ms column: UTC time of week, see utc_time_of_week.h
   utc_time_of_week_t utc_time_of_week;
@@ -225,7 +318,8 @@ main (int argc, char *argv[])
 
       uint32_t record[(sizeof(measurement_data_t) + sizeof(float3vector)
 	  + sizeof(D_GNSS_coordinates_t) + sizeof(uint32_t)
-	  + sizeof(state_vector_t) + 2 * sizeof(float) + 13 * sizeof(float) + sizeof(int32_t))
+	  + sizeof(state_vector_t) + 2 * sizeof(float) + 13 * sizeof(float) + sizeof(int32_t)
+	  + 7 * sizeof(float))
 	  / sizeof(uint32_t)];
       uint8_t *p = (uint8_t*) record;
 
@@ -268,6 +362,20 @@ main (int argc, char *argv[])
       p += sizeof(variometer_signals);
       memcpy (p, &time_ms, sizeof(time_ms));
       p += sizeof(time_ms);
+      if (parquet_with_noncausal)
+	{
+	  // non-causal data of the previous pass at this sample, 0 if not available
+	  const SIL::channel_t channels[7] =
+	    { SIL::NONCAUSAL_WIND_NORTH, SIL::NONCAUSAL_WIND_EAST, SIL::NONCAUSAL_WIND_DOWN,
+		SIL::NONCAUSAL_VARIO_UNCOMPENSATED, SIL::NONCAUSAL_SPEED_COMPENSATION, SIL::NONCAUSAL_VARIO_TEK,
+		SIL::NONCAUSAL_VARIO_UDU };
+	  float noncausal[7];
+	  for (unsigned i = 0; i < 7; ++i)
+	    if (not multi_pass.previous (channels[i], 0, noncausal[i]))
+	      noncausal[i] = 0.0f;
+	  memcpy (p, noncausal, sizeof(noncausal));
+	  p += sizeof(noncausal);
+	}
       parquet_file.append (record, p - (uint8_t*) record);
     };
 #endif
@@ -480,7 +588,13 @@ main (int argc, char *argv[])
 	    imu_data.timestamp = timestamp_TOW;
 	    new_input.type = IMU_DATA;
 	    new_input.data = &imu_data;
+#if SIL_PASSES > 1
+	    SIL_before_100Hz (sample_index - 1);
+#endif
 	    organizer->on_new_information (new_input);
+#if SIL_PASSES > 1
+	    SIL_after_100Hz ();
+#endif
 
 	    pressure_data_timed_t pressure_record;
 	    pressure_record.absolute_pressure = observations.static_pressure;
@@ -539,7 +653,13 @@ main (int argc, char *argv[])
 
 	    new_input.type = IMU_DATA;
 	    new_input.data = &imu_data;
+#if SIL_PASSES > 1
+	    SIL_before_100Hz (sample_index - 1);
+#endif
 	    organizer->on_new_information (new_input);
+#if SIL_PASSES > 1
+	    SIL_after_100Hz ();
+#endif
 
 	    ++records;
 
@@ -759,6 +879,28 @@ main (int argc, char *argv[])
 #if EXPORT_PARQUET_FILE
   parquet_file.close (); // explicitly: exit() below skips destructors
 #endif
+
+  if (not last_pass)
+    {
+      // derive the non-causal data for the next pass from this pass
+      multi_pass.end_pass ();
+      float vario_tc = SIL_NONCAUSAL_VARIO_TC > 0.0f ? SIL_NONCAUSAL_VARIO_TC : configuration (VARIO_TC);
+      if (not (vario_tc > 0.0f))
+	vario_tc = DEFAULT_VARIO_TC;
+      for (unsigned i = 0; i < 3; ++i)
+	multi_pass.derive_gaussian ((SIL::channel_t) (SIL::WIND_NORTH + i),
+				    (SIL::channel_t) (SIL::NONCAUSAL_WIND_NORTH + i),
+				    SIL_NONCAUSAL_WIND_TC / FAST_SAMPLING_TIME);
+      multi_pass.derive_zero_phase_pt2 (SIL::VARIO_UNCOMPENSATED, SIL::NONCAUSAL_VARIO_UNCOMPENSATED, FAST_SAMPLING_TIME / vario_tc);
+      multi_pass.derive_zero_phase_pt2 (SIL::SPEED_COMPENSATION, SIL::NONCAUSAL_SPEED_COMPENSATION, FAST_SAMPLING_TIME / vario_tc);
+      multi_pass.derive_zero_phase_pt2 (SIL::VARIO_TEK, SIL::NONCAUSAL_VARIO_TEK, FAST_SAMPLING_TIME / vario_tc);
+      // Gaussian given by its full width at half maximum: sigma = FWHM / ( 2 sqrt( 2 ln 2))
+      multi_pass.derive_gaussian (SIL::VARIO_UDU_TEK, SIL::NONCAUSAL_VARIO_UDU,
+				  SIL_NONCAUSAL_VARIO_UDU_FWHM / ( 2.0 * sqrt( 2.0 * log( 2.0))) / FAST_SAMPLING_TIME,
+				  1); // no decimation: sigma is only 42 samples
+      continue;
+    }
+  } // pass loop
 
   char buf[512];
   strcpy (buf, argv[1]);
